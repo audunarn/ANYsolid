@@ -76,7 +76,7 @@ def _exact_determinant(a, b, c, x):
 
 
 def _nearest_on_triangle(corners, x):
-    """Weights of the corners at the point of a triangle nearest to ``x``, with the squared distance (first) and the offset: exact."""
+    """The point of a triangle nearest to ``x``, exact: squared distance, weights of the corners, offset of ``x``."""
     a, b, c = ([Fraction(float(v)) for v in p] for p in corners)
 
     def minus(p, q):
@@ -116,9 +116,10 @@ class _Cells:
         if np.max(np.abs(self.corners)) > 1e90:
             raise ValueError('the coordinates of the mesh are too large to evaluate')
         self.low, self.high = self.corners.min(axis=1), self.corners.max(axis=1)
-        # on the surface: along each axis within 1e-10 of the cell's extent plus the rounding of that coordinate
-        self.slack = (1e-10 * np.max(self.high - self.low, axis=1)[:, None]
-                      + 8 * np.finfo(float).eps * np.max(np.abs(self.corners), axis=1))
+        # on the surface: within 1e-10 of the cell's extent once the rounding of each coordinate is taken off
+        self.rounding = 8 * np.finfo(float).eps * np.max(np.abs(self.corners), axis=1)
+        self.reach = 1e-10 * np.max(self.high - self.low, axis=1)
+        self.slack = self.reach[:, None] + self.rounding  # along each axis at most
         faces = np.sort(mesh.cells[:, _FACES], axis=2).reshape(-1, 3)
         _, first, count = np.unique(faces, axis=0, return_index=True, return_counts=True)
         self.outer = np.zeros(len(faces), dtype=bool)  # face i of cell c, at 4c + i, belongs to no other cell
@@ -178,7 +179,8 @@ class _Cells:
             for i, face in enumerate(_FACES):
                 if self.outer[4 * cell + i]:
                     squared, weights, offset = _nearest_on_triangle(corners[list(face)], x)
-                    if squared < best[0] and all(abs(d) <= float(s) for d, s in zip(offset, slack)):
+                    beyond = np.maximum(np.abs([float(d) for d in offset]) - self.rounding[cell], 0)
+                    if squared < best[0] and np.linalg.norm(beyond) <= self.reach[cell]:
                         full = np.zeros(4)
                         full[list(face)] = [float(w) for w in weights]
                         best = (squared, cell, full)
