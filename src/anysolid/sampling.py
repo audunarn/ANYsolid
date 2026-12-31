@@ -35,7 +35,7 @@ def _masked(value):
         return False
     try:
         return any(_masked(v) for v in value)
-    except TypeError:
+    except (TypeError, NotImplementedError):  # not a container, or a buffer of plain numbers
         return False
 
 
@@ -122,20 +122,21 @@ class _Cells:
         _, first, count = np.unique(faces, axis=0, return_index=True, return_counts=True)
         self.outer = np.zeros(len(faces), dtype=bool)  # face i of cell c, at 4c + i, belongs to no other cell
         self.outer[first[count == 1]] = True
-        # one tree per size of cell (a factor 2): all cells that can reach a point are near it in their tree
-        centre = self.corners.mean(axis=1)
-        radius = np.linalg.norm(self.corners - centre[:, None], axis=2).max(axis=1) + 2 * self.slack
-        size = np.frexp(radius)[1]
+        # one tree per box size (a factor 2 along each axis), in units of that size: a box that holds a point has
+        # its centre within 1 of it along every axis, and few other boxes have, also among long thin cells
+        half = (self.high - self.low) / 2 + 2 * self.slack[:, None]
+        size, group = np.unique(np.frexp(half)[1], axis=0, return_inverse=True)
         self.trees = []
-        for value in np.unique(size):
-            rows = np.flatnonzero(size == value)
-            self.trees.append((rows, cKDTree(centre[rows]), radius[rows].max() * (1 + 1e-9)))
+        for k, exponent in enumerate(size):
+            members, scale = np.flatnonzero(group.ravel() == k), np.ldexp(1.0, exponent)
+            self.trees.append((members, cKDTree((self.low + half)[members] / scale), scale))
+        self.limit = 2_000_000  # pairs of a point and a candidate handled at a time (memory)
 
     def _pairs(self, points):
         """Rows and cells of every pair of a point and a cell whose box, grown by its slack, holds it."""
         rows, cells = [], []
-        for members, tree, radius in self.trees:
-            hits = tree.query_ball_point(points, radius)
+        for members, tree, scale in self.trees:
+            hits = tree.query_ball_point(points / scale, 1.001, p=np.inf)
             count = np.fromiter(map(len, hits), dtype=np.int64, count=len(hits))
             row = np.repeat(np.arange(len(points)), count)
             cell = members[np.fromiter((c for hit in hits for c in hit), dtype=np.int64, count=count.sum())]
@@ -145,11 +146,23 @@ class _Cells:
             cells.append(cell[keep])
         return np.concatenate(rows), np.concatenate(cells)
 
-    def _holds(self, cell, point, value, bound):
-        """The point lies in the closed cell; ``value`` and ``bound`` are its determinants."""
+    def _parts(self, points):
+        """Consecutive slices of the points with at most ``limit`` candidates each, or one point."""
+        count = sum(tree.query_ball_point(points / scale, 1.001, p=np.inf, return_length=True)
+                    for _, tree, scale in self.trees)
+        start, total = 0, 0
+        for i, n in enumerate(count.tolist()):
+            if i > start and total + n > self.limit:
+                yield slice(start, i)
+                start, total = i, 0
+            total += n
+        yield slice(start, len(points))
+
+    def _weights(self, cell, point):
+        """The barycentric coordinates of a point in the closed cell, or None: exact, then rounded once."""
         x = [Fraction(float(p)) for p in point]
-        return all(value[i] > bound[i] or not value[i] < -bound[i]
-                   and _exact_determinant(*self.corners[cell][list(_FACES[i])], x) >= 0 for i in range(4))
+        weights = [_exact_determinant(*self.corners[cell][list(face)], x) for face in _FACES]
+        return None if min(weights) < 0 else np.array([float(w / sum(weights)) for w in weights])
 
     def _nearest_surface(self, cells, value, bound, point):
         """The cell with the nearest outer face within its slack of a point outside all cells, or -1, and the
@@ -171,21 +184,28 @@ class _Cells:
         return best[1:]
 
     def locate(self, points):
-        """Cell of each point, or -1; and ``{row: barycentric coordinates}`` of the points moved to the surface."""
+        """Cell of each point, or -1; and ``{row: barycentric coordinates}`` of the points on or moved to a face."""
         found, moved = np.full(len(points), -1, dtype=np.int64), {}
         pad = self.slack.max()
         near = np.flatnonzero(np.all((points >= self.low.min(axis=0) - pad)
                                      & (points <= self.high.max(axis=0) + pad), axis=1))
         if not len(near):
             return found, moved
+        for part in self._parts(points[near]):
+            self._locate(near[part], points, found, moved)
+        return found, moved
+
+    def _locate(self, near, points, found, moved):
         rows, cells = self._pairs(points[near])
         rows = near[rows]
         value, bound = _determinants(self.corners[cells], points[rows])
         inside = np.all(value > bound, axis=1)
         found[rows[inside]] = cells[inside]
         for k in np.flatnonzero(~inside & ~np.any(value < -bound, axis=1) & (found[rows] < 0)):
-            if found[rows[k]] < 0 and self._holds(cells[k], points[rows[k]], value[k], bound[k]):
-                found[rows[k]] = cells[k]
+            if found[rows[k]] < 0:
+                weights = self._weights(cells[k], points[rows[k]])
+                if weights is not None:
+                    found[rows[k]], moved[rows[k]] = cells[k], weights
         left = np.flatnonzero(found[rows] < 0)
         left = left[np.argsort(rows[left], kind='stable')]
         for part in np.split(left, np.flatnonzero(np.diff(rows[left])) + 1) if len(left) else ():
@@ -193,7 +213,6 @@ class _Cells:
             cell, weights = self._nearest_surface(cells[part], value[part], bound[part], points[row])
             if cell >= 0:
                 found[row], moved[row] = cell, weights
-        return found, moved
 
 
 def _evaluate(prepared, fields, cells, points, moved):

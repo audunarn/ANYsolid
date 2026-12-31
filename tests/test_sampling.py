@@ -355,3 +355,42 @@ def test_masks_in_any_container_are_refused():
     for kind in (list, tuple, deque, UserList):
         with pytest.raises(ValueError, match='masked'):
             stress_at_points(p, np.zeros(p.ndof), kind([row]))
+
+
+# -- review round 4 -----------------------------------------------------------------------------
+def test_a_point_on_the_face_of_a_flat_cell_is_evaluated_on_that_face():
+    b, c, h = np.array([9, 9, 2.]) / 16, np.array([5, 15, 14.]) / 16, 2.**-36
+    q = (b + c) / 4
+    p = prepare(SolidMesh([[0, 0, 0], b, c, q + [0, 0, h]], [[0, 1, 2, 3] if np.linalg.det([b, c, q + [0, 0, h]]) > 0
+                                                             else [0, 2, 1, 3]]),
+                dict(elastic_modulus=E, poisson_ratio=NU), order=2)
+    normal = np.cross(b, c)
+
+    def field(x):
+        apex = x @ normal / (h * normal[2])
+        return np.stack([1e-3 * h * apex ** 2, 0 * apex, 0 * apex], axis=1)
+
+    assert np.abs(stress_at_points(p, coefficients(p, field), [q]).stress).max() < 1e-3
+
+
+def test_long_thin_cells_do_not_make_every_cell_a_candidate():
+    from anysolid import sampling
+    base = box(1, 5).mesh
+    x = base.coordinates * [32, 1, 1]
+    cells = sampling._Cells(SolidMesh(x, base.cells))
+    points = np.random.default_rng(9).random((500, 3)) * [32, 1, 1]
+    tried = sum(tree.query_ball_point(points / scale, 1.001, p=np.inf, return_length=True).sum()
+                for _members, tree, scale in cells.trees)
+    assert tried < 500 * len(points) and len(base.cells) > 100000
+    whole = cells.locate(points)[0]
+    small = sampling._Cells(SolidMesh(x, base.cells))
+    small.limit = 200  # the same in many small parts
+    np.testing.assert_array_equal(whole, small.locate(points)[0])
+    assert (whole >= 0).all()
+
+
+def test_a_buffer_of_numbers_is_ordinary_input():
+    p = box(1, 0)
+    a = np.zeros((2, p.ndof))
+    got = stress_at_points(p, memoryview(a), memoryview(np.array([[.2, .2, .2]])))
+    assert got.stress.shape == (2, 1, 3, 3)
