@@ -130,3 +130,78 @@ def test_results_are_read_only_and_importing_anysolid_stays_light():
     assert not got.stress.flags.writeable and not got.cell_ids.flags.writeable
     code = 'import sys, anysolid; assert not {"skfem", "anysolid.sampling"} & set(sys.modules)'
     subprocess.run([sys.executable, '-c', code], check=True)
+
+
+def solid(x, cells, **kwargs):
+    x = np.asarray(x, dtype=float)
+    cells = [c if np.linalg.det(x[c[1:]] - x[c[0]]) > 0 else [c[0], c[2], c[1], c[3]] for c in cells]
+    return prepare(SolidMesh(x, cells, **kwargs), dict(elastic_modulus=E, poisson_ratio=NU), order=1)
+
+
+def test_a_near_miss_among_the_nearest_cells_does_not_hide_the_holding_cell():
+    # the holding cell is tall, so 65 cells below the face have nearer centroids; the point is one rounding
+    # step above the face, and the cell below misses it by less than any tolerance
+    z, n = 1e6, 64
+    s = np.linspace(0, 1, n + 1)
+    fan = np.column_stack([500000.3 + .4 * s, np.full(n + 1, .3), np.full(n + 1, z - 1)])
+    x = np.vstack([[[499999, -1, z], [500002, -1, z], [500000.5, 2, z], [500000.5, .5, z + 100], [500000.5, .5, z - 2]],
+                   fan, [[500000.5, .6, z - 1], [500000.5, .5, z - 1.1]]])
+    cells = [[0, 1, 2, 3], [0, 1, 2, 4]] + [[5 + i, 6 + i, 6 + n, 7 + n] for i in range(n)]
+    p = solid(x, cells, cell_ids=np.arange(len(cells)) + 100)
+    point = [500000.5, .5, np.nextafter(z, np.inf)]
+    assert stress_at_points(p, np.zeros(p.ndof), [point]).cell_ids[0] == 100
+
+
+def test_a_point_on_the_face_of_a_very_flat_cell_is_inside():
+    a, b = np.array([.625, -.5625, -.75]), np.array([.9375, -.4375, .6875])
+    p = solid([[0, 0, 0], a, b, (a + b) / 2 + [0, 0, 2.**-20]], [[0, 1, 2, 3]])
+    assert stress_at_points(p, np.zeros(p.ndof), [(a + b) / 4]).cell_ids[0] == 0
+
+
+def test_how_far_outside_still_counts_as_on_the_surface():
+    p = box(1, 1)
+    assert stress_at_points(p, np.zeros(p.ndof), [[.25, .3, -1e-11]]).stress.shape == (1, 3, 3)
+    with pytest.raises(PointOutsideSolid):
+        stress_at_points(p, np.zeros(p.ndof), [[.25, .3, -1e-9]])
+
+
+@pytest.mark.parametrize('point', [[1e155, 0, 0], [0, -1e300, 1e300]])
+def test_a_point_at_an_enormous_distance_is_outside(point):
+    p = box(1, 0)
+    with pytest.raises(PointOutsideSolid):
+        stress_at_points(p, np.zeros(p.ndof), [point])
+
+
+@pytest.mark.parametrize('make', [
+    lambda a, x: (a + 1j, x), lambda a, x: (a, np.asarray(x) + 0j), lambda a, x: (a.astype(str), x),
+    lambda a, x: ([None] * len(a), x), lambda a, x: (a.astype(bool), x), lambda a, x: ([10**400] * len(a), x),
+    lambda a, x: (np.ma.masked_equal(a, 0), x), lambda a, x: (a, np.ma.masked_equal(x, .5))])
+def test_values_that_are_not_real_numbers_are_refused(make):
+    p = box(1, 0)
+    with pytest.raises(ValueError):
+        stress_at_points(p, *make(np.zeros(p.ndof), [[.5, .5, .5]]))
+
+
+@pytest.mark.parametrize('order', [1, 2])
+def test_several_points_in_a_mesh_of_one_cell(order):
+    p = prepare(SolidMesh(np.vstack([np.zeros(3), np.eye(3)]), [[0, 1, 2, 3]]),
+                dict(elastic_modulus=E, poisson_ratio=NU), order=order)
+    g = np.random.default_rng(11).normal(size=(3, 3)) * 1e-4
+    got = stress_at_points(p, coefficients(p, lambda c: c @ g.T), [[.1, .1, .1], [.2, .3, .1], [.05, .6, .2]])
+    np.testing.assert_array_equal(got.cell_ids, [0, 0, 0])
+    close(got.stress, np.broadcast_to(hooke(g), (3, 3, 3)))
+
+
+def test_a_large_batch_gives_the_same_bits_as_its_parts_and_names_the_right_rows():
+    from anysolid import sampling
+    rng = np.random.default_rng(12)
+    p, n = box(2, 1), 2 * sampling._BATCH + 5
+    a, x = rng.normal(size=(2, p.ndof)), rng.random((n, 3))
+    got = stress_at_points(p, a, x)
+    part = stress_at_points(p, a, x[-20:])
+    np.testing.assert_array_equal(got.stress[:, -20:], part.stress)
+    np.testing.assert_array_equal(got.cell_ids[-20:], part.cell_ids)
+    x[[3, n - 1]] = 2.
+    with pytest.raises(PointOutsideSolid) as error:
+        stress_at_points(p, a, x)
+    assert error.value.rows == (3, n - 1)

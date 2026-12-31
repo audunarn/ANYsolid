@@ -110,14 +110,17 @@ or project between elements. Quadrature points/weights belong to the selected
 upstream integration rule; consumers should use the weights explicitly.
 
 `anysolid.sampling.stress_at_points(prepared, coefficients, points)` gives the
-Cauchy stress in Pa at chosen points `(N,3)` inside the solid, for one field
-`(ndof,)` or several `(K,ndof)`. The value is that of the discrete field in the
-one cell that holds the point: no averaging, smoothing or extrapolation. Stress
-jumps between cells, so a point on a shared face gets the value of one of its
-cells; `cell_ids` names it. Points outside are refused with `PointOutsideSolid`,
-whose `rows` names them. It is imported from its own module, so
-`anysolid/__init__.py` and `backend.py`, which evidence files record by hash,
-are unchanged.
+Cauchy stress in Pa at chosen points `(N,3)` inside the solid. One real field
+`(ndof,)` gives `stress` `(N,3,3)`; several, `(K,ndof)`, give `(K,N,3,3)`, also
+for K = 1. `cell_ids` `(N,)` holds the external id of the cell of each point. The
+value is that of the discrete field in the one cell that holds the point: no
+averaging, smoothing or extrapolation. Stress jumps between cells, so a point on
+a shared face gets the value of one of its cells. A point up to 1e-10 of the
+cell's size outside the surface counts as on it (rounding); any other point
+outside is refused with `PointOutsideSolid`, whose `rows` names all of them.
+Complex fields are refused: give the real and imaginary part as two fields.
+The function is imported from its own module, so `anysolid/__init__.py` and
+`backend.py`, which evidence files record by hash, are unchanged.
 
 `cache_signature()` is a deterministic SHA-256 of snapshot arrays, group names
 and IDs, provenance, material, displacement/geometry orders, units, backend
