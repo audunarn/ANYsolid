@@ -115,8 +115,9 @@ Cauchy stress in Pa at chosen points `(N,3)` inside the solid. One real field
 for K = 1. `cell_ids` `(N,)` holds the external id of the cell of each point. The
 value is that of the discrete field in the one cell that holds the point: no
 averaging, smoothing or extrapolation. Stress jumps between cells, so a point on
-a shared face gets the value of one of its cells. A point up to 1e-10 of the
-cell's size outside the surface counts as on it (rounding); any other point
+a shared face gets the value of one of its cells. Which cell holds a point is
+decided exactly on the stored coordinates. A point up to 1e-10 of the cell's size
+outside the surface (rounding) gets the value at the surface; any other point
 outside is refused with `PointOutsideSolid`, whose `rows` names all of them.
 Complex fields are refused: give the real and imaginary part as two fields.
 The function is imported from its own module, so `anysolid/__init__.py` and

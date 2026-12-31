@@ -205,3 +205,96 @@ def test_a_large_batch_gives_the_same_bits_as_its_parts_and_names_the_right_rows
     with pytest.raises(PointOutsideSolid) as error:
         stress_at_points(p, a, x)
     assert error.value.rows == (3, n - 1)
+
+
+# -- review round 2: decisions without rounding -------------------------------------------------
+def test_the_side_of_a_slanted_face_is_decided_exactly():
+    face = np.array([[0, 0, 0], [-2, -2, -2], [1, -1, 2.]])
+    p = solid(np.vstack([face, [[-1, 0, 0], [1, 0, 0]]]), [[0, 1, 2, 3], [0, 1, 2, 4]], cell_ids=[10, 20])
+    for towards, cell in ((-np.inf, 10), (np.inf, 20)):
+        got = stress_at_points(p, np.zeros(p.ndof), [[np.nextafter(-.25, towards), -.75, 0]])
+        assert got.cell_ids[0] == cell
+
+
+def test_random_points_one_rounding_step_from_a_shared_face_get_the_right_side():
+    from fractions import Fraction
+    rng = np.random.default_rng(21)
+    checked = 0
+    for _ in range(60):
+        shift = rng.choice([0., 1e3, 1e6])
+        x = rng.random((5, 3)) + shift
+        normal = np.cross(x[1] - x[0], x[2] - x[0])
+        side = (x[3:] - x[0]) @ normal
+        if side[0] * side[1] >= 0 or min(abs(side)) < 1e-2:
+            continue
+        p = solid(x, [[0, 1, 2, 3], [0, 1, 2, 4]])
+        for point in rng.dirichlet((3, 3, 3), 10) @ x[:3]:
+            rows = [[Fraction(float(b)) - Fraction(float(a)) for a, b in zip(x[0], q)] for q in (x[1], x[2], point)]
+            (a, b, c), (d, e, f), (g, h, i) = rows
+            exact = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+            if exact == 0:
+                continue
+            checked += 1
+            got = stress_at_points(p, np.zeros(p.ndof), [point]).cell_ids[0]
+            assert got == (0 if (exact > 0) == (side[0] > 0) else 1)
+    assert checked > 100
+
+
+def test_a_point_on_the_face_of_a_needle_triangle_is_inside():
+    a = np.array([0.5705062280777611, 0.5717187150523841, 0.9382720350456566])
+    b = np.array([0.2852531169092458, 0.28585935678086116, 0.46913601430310337])
+    p = solid([[0, 0, 0], a, b, [0, 0, 1]], [[0, 1, 2, 3]])
+    assert stress_at_points(p, np.zeros(p.ndof), [(a + b) / 4]).cell_ids[0] == 0
+
+
+def test_a_point_taken_as_on_the_surface_gets_the_value_at_the_surface():
+    x = [[0, 0, 0], [100, 0, 0], [0, 100, 0], [0, 0, 1e-9]]
+    p = prepare(SolidMesh(x, [[0, 1, 2, 3]]), dict(elastic_modulus=E, poisson_ratio=NU), order=2)
+    a = coefficients(p, lambda c: np.stack([1e-12 * (c[:, 2] / 1e-9) ** 2, 0 * c[:, 0], 0 * c[:, 0]], axis=1))
+    got = stress_at_points(p, a, [[25, 25, 0], [25, 25, -5e-9]]).stress
+    assert np.abs(got[0]).max() < 1e-3
+    np.testing.assert_allclose(got[1], got[0], atol=1e-3)
+
+
+def test_complex_values_inside_object_arrays_and_masks_inside_lists_are_refused():
+    p = box(1, 0)
+    a = np.zeros(p.ndof, dtype=object)
+    a[3] = np.complex128(1e-3j)
+    with pytest.raises(ValueError):
+        stress_at_points(p, a, [[.5, .5, .5]])
+    with pytest.raises(ValueError):
+        stress_at_points(p, [np.ma.masked_equal(np.zeros(p.ndof), 0)], [[.5, .5, .5]])
+
+
+def test_an_enormous_mesh_is_no_index_error():
+    p = solid(np.vstack([np.zeros(3), np.eye(3)]) * 1e100, [[0, 1, 2, 3]])
+    with pytest.raises(PointOutsideSolid):
+        stress_at_points(p, np.zeros(p.ndof), [[1e100, 1e100, 1e100]])
+
+
+def test_many_points_on_the_surface_are_quick():
+    import time
+    p = box(1, 4)
+    assert len(p.mesh.cells) > 20000
+    x = np.random.default_rng(5).random((1000, 3))
+    x[:, 2] = 0
+    start = time.perf_counter()
+    stress_at_points(p, np.zeros(p.ndof), x)
+    assert time.perf_counter() - start < 5
+
+
+def test_points_rounded_off_a_slanted_surface_are_found_quickly_at_the_nearest_surface_point():
+    import time
+    from anysolid import sampling
+    p0 = box(1, 3)
+    c, k = np.cos(.7), np.sin(.7)
+    turn = np.array([[c, -k, 0], [k, c, 0], [0, 0, 1]]) @ np.array([[1, 0, 0], [0, c, -k], [0, k, c]])
+    p = prepare(SolidMesh(p0.mesh.coordinates @ turn.T, p0.mesh.cells), dict(elastic_modulus=E, poisson_ratio=NU), order=1)
+    x = np.random.default_rng(6).random((1000, 3))
+    x[:, 2] = 0
+    x = x @ turn.T
+    start = time.perf_counter()
+    found, at = sampling._Cells(p.mesh).locate(x)
+    assert time.perf_counter() - start < 10
+    assert (found >= 0).all() and (at != x).any()  # some really were outside by rounding
+    assert np.linalg.norm(at - x, axis=1).max() < 1e-15 * 4
