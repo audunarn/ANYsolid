@@ -109,6 +109,16 @@ uses upstream `sym_grad` and `linear_stress`; it does not smooth nodal stresses
 or project between elements. Quadrature points/weights belong to the selected
 upstream integration rule; consumers should use the weights explicitly.
 
+`anysolid.sampling.stress_at_points(prepared, coefficients, points)` gives the
+Cauchy stress in Pa at chosen points `(N,3)` inside the solid, for one field
+`(ndof,)` or several `(K,ndof)`. The value is that of the discrete field in the
+one cell that holds the point: no averaging, smoothing or extrapolation. Stress
+jumps between cells, so a point on a shared face gets the value of one of its
+cells; `cell_ids` names it. Points outside are refused with `PointOutsideSolid`,
+whose `rows` names them. It is imported from its own module, so
+`anysolid/__init__.py` and `backend.py`, which evidence files record by hash,
+are unchanged.
+
 `cache_signature()` is a deterministic SHA-256 of snapshot arrays, group names
 and IDs, provenance, material, displacement/geometry orders, units, backend
 version and schema. It identifies the supplied discrete content, not a
