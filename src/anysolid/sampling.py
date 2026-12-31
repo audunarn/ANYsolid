@@ -5,7 +5,6 @@ import numpy as np
 from scipy.spatial import cKDTree
 from .mesh import _immutable
 
-_NEAR = 16  # cells tried by centroid distance before the search over all bounding boxes
 _BATCH = 8192  # points handled at a time (memory)
 
 
@@ -27,7 +26,17 @@ class PointStress:
 
 
 def _masked(value):
-    return np.ma.is_masked(value) or isinstance(value, (list, tuple)) and any(_masked(v) for v in value)
+    """A masked entry anywhere in arrays and containers; ``np.asarray`` would drop the mask of an inner array."""
+    if isinstance(value, np.ndarray) and value.dtype != object:
+        return np.ma.is_masked(value)
+    if np.ma.is_masked(value):
+        return True
+    if isinstance(value, (str, bytes)) or getattr(value, 'ndim', 1) == 0:
+        return False
+    try:
+        return any(_masked(v) for v in value)
+    except TypeError:
+        return False
 
 
 def _real(value, name):
@@ -66,9 +75,9 @@ def _exact_determinant(a, b, c, x):
     return a2 * (b0 * c1 - b1 * c0) + a0 * (b1 * c2 - b2 * c1) + a1 * (b2 * c0 - b0 * c2)
 
 
-def _nearest_on_triangle(corners, point):
-    """The point of a triangle nearest to ``point``: exact, then rounded once."""
-    a, b, c, x = ([Fraction(float(v)) for v in p] for p in (*corners, point))
+def _nearest_on_triangle(corners, x):
+    """Weights of the corners at the point of a triangle nearest to ``x``, and the squared distance: exact."""
+    a, b, c = ([Fraction(float(v)) for v in p] for p in corners)
 
     def minus(p, q):
         return [u - v for u, v in zip(p, q)]
@@ -76,21 +85,26 @@ def _nearest_on_triangle(corners, point):
     def dot(p, q):
         return sum(u * v for u, v in zip(p, q))
 
+    def measured(weights):
+        on = [sum(w * v for w, v in zip(weights, column)) for column in zip(a, b, c)]
+        return dot(minus(x, on), minus(x, on)), weights
+
     ab, ac, ax = minus(b, a), minus(c, a), minus(x, a)
     d00, d01, d11, d20, d21 = dot(ab, ab), dot(ab, ac), dot(ac, ac), dot(ax, ab), dot(ax, ac)
     area = d00 * d11 - d01 * d01
     v, w = d11 * d20 - d01 * d21, d00 * d21 - d01 * d20
     if area > 0 and v >= 0 and w >= 0 and v + w <= area:  # straight above the triangle
-        return np.array([float(p + (v * q + w * r) / area) for p, q, r in zip(a, ab, ac)])
-    best = None
-    for p, q in ((a, b), (b, c), (c, a)):
-        along, length = minus(q, p), dot(minus(q, p), minus(q, p))
+        return measured([1 - (v + w) / area, v / area, w / area])
+    edges = []
+    for i, k in ((0, 1), (1, 2), (2, 0)):
+        p, q = (a, b, c)[i], (a, b, c)[k]
+        along = minus(q, p)
+        length = dot(along, along)
         t = min(max(dot(minus(x, p), along) / length, Fraction(0)), Fraction(1)) if length else Fraction(0)
-        on = [u + t * v for u, v in zip(p, along)]
-        squared = dot(minus(x, on), minus(x, on))
-        if best is None or squared < best[0]:
-            best = (squared, on)
-    return np.array([float(u) for u in best[1]])
+        weights = [Fraction(0)] * 3
+        weights[i], weights[k] = 1 - t, t
+        edges.append(measured(weights))
+    return min(edges)
 
 
 class _Cells:
@@ -98,12 +112,38 @@ class _Cells:
 
     def __init__(self, mesh):
         self.corners = mesh.coordinates[mesh.cells]
+        if np.max(np.abs(self.corners)) > 1e90:
+            raise ValueError('the coordinates of the mesh are too large to evaluate')
         self.low, self.high = self.corners.min(axis=1), self.corners.max(axis=1)
         # on the surface: within 1e-10 of the cell's extent, or the rounding of its coordinates
         self.slack = (1e-10 * np.max(self.high - self.low, axis=1)
                       + 8 * np.finfo(float).eps * np.max(np.abs(self.corners), axis=(1, 2)))
-        self.tree = cKDTree(self.corners.mean(axis=1))
-        self.near = min(_NEAR, len(self.corners))
+        faces = np.sort(mesh.cells[:, _FACES], axis=2).reshape(-1, 3)
+        _, first, count = np.unique(faces, axis=0, return_index=True, return_counts=True)
+        self.outer = np.zeros(len(faces), dtype=bool)  # face i of cell c, at 4c + i, belongs to no other cell
+        self.outer[first[count == 1]] = True
+        # one tree per size of cell (a factor 2): all cells that can reach a point are near it in their tree
+        centre = self.corners.mean(axis=1)
+        radius = np.linalg.norm(self.corners - centre[:, None], axis=2).max(axis=1) + 2 * self.slack
+        size = np.frexp(radius)[1]
+        self.trees = []
+        for value in np.unique(size):
+            rows = np.flatnonzero(size == value)
+            self.trees.append((rows, cKDTree(centre[rows]), radius[rows].max() * (1 + 1e-9)))
+
+    def _pairs(self, points):
+        """Rows and cells of every pair of a point and a cell whose box, grown by its slack, holds it."""
+        rows, cells = [], []
+        for members, tree, radius in self.trees:
+            hits = tree.query_ball_point(points, radius)
+            count = np.fromiter(map(len, hits), dtype=np.int64, count=len(hits))
+            row = np.repeat(np.arange(len(points)), count)
+            cell = members[np.fromiter((c for hit in hits for c in hit), dtype=np.int64, count=count.sum())]
+            slack = self.slack[cell][:, None]
+            keep = np.all((points[row] >= self.low[cell] - slack) & (points[row] <= self.high[cell] + slack), axis=1)
+            rows.append(row[keep])
+            cells.append(cell[keep])
+        return np.concatenate(rows), np.concatenate(cells)
 
     def _holds(self, cell, point, value, bound):
         """The point lies in the closed cell; ``value`` and ``bound`` are its determinants."""
@@ -112,57 +152,57 @@ class _Cells:
                    and _exact_determinant(*self.corners[cell][list(_FACES[i])], x) >= 0 for i in range(4))
 
     def _nearest_surface(self, cells, value, bound, point):
-        """The nearest cell within its slack of a point outside all of them, and the nearest point of its surface."""
+        """The cell with the nearest outer face within its slack of a point outside all cells, or -1, and the
+        barycentric coordinates of the nearest point in that cell."""
+        x = [Fraction(float(p)) for p in point]
         best = (np.inf, -1, None)
         for cell, v, e in zip(cells, value, bound):
-            corners = self.corners[cell]
+            corners, slack = self.corners[cell], self.slack[cell]
             size = np.linalg.norm(self.high[cell] - self.low[cell])
-            if np.any(-v - e > 2 * self.slack[cell] * size * size):  # farther than that outside one face plane
+            if np.any(-v - e > 2 * slack * size * size):  # farther than that outside one face plane
                 continue
-            for face in _FACES:
-                on = _nearest_on_triangle(corners[list(face)], point)
-                distance = np.linalg.norm(on - point)
-                if distance <= self.slack[cell] and distance < best[0]:
-                    best = (distance, cell, on)
+            for i, face in enumerate(_FACES):
+                if self.outer[4 * cell + i]:
+                    squared, weights = _nearest_on_triangle(corners[list(face)], x)
+                    if squared <= Fraction(float(slack)) ** 2 and squared < best[0]:
+                        full = np.zeros(4)
+                        full[list(face)] = [float(w) for w in weights]
+                        best = (squared, cell, full)
         return best[1:]
 
     def locate(self, points):
-        """Cell of each point, or -1, and the point to evaluate: itself, or the nearest one in the cell."""
-        found, at = np.full(len(points), -1, dtype=np.int64), points.copy()
+        """Cell of each point, or -1; and ``{row: barycentric coordinates}`` of the points moved to the surface."""
+        found, moved = np.full(len(points), -1, dtype=np.int64), {}
         pad = self.slack.max()
-        rows = np.flatnonzero(np.all((points >= self.low.min(axis=0) - pad)
+        near = np.flatnonzero(np.all((points >= self.low.min(axis=0) - pad)
                                      & (points <= self.high.max(axis=0) + pad), axis=1))
-        if not len(rows):
-            return found, at
-        near = self.tree.query(points[rows], self.near)[1].reshape(len(rows), -1)  # k=1 gives a vector
-        near = np.minimum(near, len(self.corners) - 1)  # the tree's mark for "none", at overflowing distances
-        for candidate in near.T:
-            value, bound = _determinants(self.corners[candidate], points[rows])
-            inside = np.all(value > bound, axis=1)
-            open_ = found[rows] < 0
-            found[rows[inside & open_]] = candidate[inside & open_]
-            for i in np.flatnonzero(open_ & ~inside & ~np.any(value < -bound, axis=1)):
-                if self._holds(candidate[i], points[rows[i]], value[i], bound[i]):
-                    found[rows[i]] = candidate[i]
-        for row in rows[found[rows] < 0]:  # every cell whose box reaches the point
-            x = points[row]
-            cells = np.flatnonzero(np.all((x >= self.low - self.slack[:, None])
-                                          & (x <= self.high + self.slack[:, None]), axis=1))
-            value, bound = _determinants(self.corners[cells], np.broadcast_to(x, (len(cells), 3)))
-            for k in np.flatnonzero(~np.any(value < -bound, axis=1)):
-                if self._holds(cells[k], x, value[k], bound[k]):
-                    found[row] = cells[k]
-                    break
-            else:
-                cell, on = self._nearest_surface(cells, value, bound, x)
-                if cell >= 0:
-                    found[row], at[row] = cell, on
-        return found, at
+        if not len(near):
+            return found, moved
+        rows, cells = self._pairs(points[near])
+        rows = near[rows]
+        value, bound = _determinants(self.corners[cells], points[rows])
+        inside = np.all(value > bound, axis=1)
+        found[rows[inside]] = cells[inside]
+        for k in np.flatnonzero(~inside & ~np.any(value < -bound, axis=1) & (found[rows] < 0)):
+            if found[rows[k]] < 0 and self._holds(cells[k], points[rows[k]], value[k], bound[k]):
+                found[rows[k]] = cells[k]
+        left = np.flatnonzero(found[rows] < 0)
+        left = left[np.argsort(rows[left], kind='stable')]
+        for part in np.split(left, np.flatnonzero(np.diff(rows[left])) + 1) if len(left) else ():
+            row = rows[part[0]]
+            cell, weights = self._nearest_surface(cells[part], value[part], bound[part], points[row])
+            if cell >= 0:
+                found[row], moved[row] = cell, weights
+        return found, moved
 
 
-def _evaluate(prepared, fields, cells, points):
+def _evaluate(prepared, fields, cells, points, moved):
     basis = prepared._basis
     reference = basis.mapping.invF(points.T[:, :, None], tind=cells)
+    for row, weights in moved.items():
+        # the backend may hold the corners of a cell in another order
+        order = [int(np.flatnonzero(prepared.mesh.cells[cells[row]] == node)[0]) for node in basis.mesh.t[:, cells[row]]]
+        reference[:, row, 0] = weights[order[1:]]
     dofs = basis.element_dofs[:, cells]
     gradient = np.zeros((len(fields), 3, 3, len(points)))
     for k in range(basis.Nbfun):
@@ -192,15 +232,18 @@ def stress_at_points(prepared, coefficients, points):
         raise ValueError('sampling points must be finite (N,3)')
     fields = np.atleast_2d(a)
     batches = [slice(i, i + _BATCH) for i in range(0, len(x), _BATCH)]
-    cells, at = np.zeros(len(x), dtype=np.int64), x
+    cells, moved = np.zeros(len(x), dtype=np.int64), []
     if batches:
-        index, at = _Cells(prepared.mesh), x.copy()
+        index = _Cells(prepared.mesh)
         for batch in batches:
-            cells[batch], at[batch] = index.locate(x[batch])
+            cells[batch], on_surface = index.locate(x[batch])
+            moved.append(on_surface)
     outside = np.flatnonzero(cells < 0)
     if len(outside):
         raise PointOutsideSolid(outside)
     stress = np.zeros((len(fields), len(x), 3, 3))
-    for batch in batches:
-        stress[:, batch] = _evaluate(prepared, fields, cells[batch], at[batch])
+    for batch, on_surface in zip(batches, moved):
+        stress[:, batch] = _evaluate(prepared, fields, cells[batch], x[batch], on_surface)
+    if not np.isfinite(stress).all():
+        raise ValueError('the stress is too large to represent')
     return PointStress(_immutable(stress if a.ndim == 2 else stress[0]), _immutable(prepared.mesh.cell_ids[cells]))

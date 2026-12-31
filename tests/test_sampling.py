@@ -267,9 +267,9 @@ def test_complex_values_inside_object_arrays_and_masks_inside_lists_are_refused(
 
 
 def test_an_enormous_mesh_is_no_index_error():
-    p = solid(np.vstack([np.zeros(3), np.eye(3)]) * 1e100, [[0, 1, 2, 3]])
+    p = solid(np.vstack([np.zeros(3), np.eye(3)]) * 1e80, [[0, 1, 2, 3]])
     with pytest.raises(PointOutsideSolid):
-        stress_at_points(p, np.zeros(p.ndof), [[1e100, 1e100, 1e100]])
+        stress_at_points(p, np.zeros(p.ndof), [[1e80, 1e80, 1e80]])
 
 
 def test_many_points_on_the_surface_are_quick():
@@ -294,7 +294,64 @@ def test_points_rounded_off_a_slanted_surface_are_found_quickly_at_the_nearest_s
     x[:, 2] = 0
     x = x @ turn.T
     start = time.perf_counter()
-    found, at = sampling._Cells(p.mesh).locate(x)
+    found, moved = sampling._Cells(p.mesh).locate(x)
     assert time.perf_counter() - start < 10
-    assert (found >= 0).all() and (at != x).any()  # some really were outside by rounding
-    assert np.linalg.norm(at - x, axis=1).max() < 1e-15 * 4
+    assert (found >= 0).all() and moved  # some really were outside by rounding
+    for row, weights in moved.items():
+        assert np.linalg.norm(weights @ p.mesh.coordinates[p.mesh.cells[found[row]]] - x[row]) < 1e-15
+
+
+# -- review round 3 -----------------------------------------------------------------------------
+def test_a_point_rounded_off_a_translated_flat_cell_is_not_extrapolated():
+    t = 500000.
+    u = np.spacing(t)
+    h = 512 * u
+    x = np.array([[0, 0, u], [1, 0, -1 + u], [0, 1, u], [0, 0, u + h]]) + t
+    p = prepare(SolidMesh(x, [[0, 1, 2, 3]]), dict(elastic_modulus=E, poisson_ratio=NU), order=2)
+
+    def field(c):
+        apex = ((c[:, 2] - t - u) + (c[:, 0] - t)) / h
+        return np.stack([1e-3 * h * apex ** 2, 0 * apex, 0 * apex], axis=1)
+
+    got = stress_at_points(p, coefficients(p, field), [np.array([.25, .25, -.25]) + t]).stress
+    assert np.abs(got).max() < 1
+
+
+def test_the_surface_tolerance_does_not_apply_to_internal_faces():
+    x = [[0, 0, 0], [0, 1, 0], [0, 0, 1], [-8, 0, 0], [1, 0, 1]]
+    p = solid(x, [[0, 1, 2, 3], [0, 1, 2, 4]], cell_ids=[10, 20])
+    with pytest.raises(PointOutsideSolid):
+        stress_at_points(p, np.zeros(p.ndof), [[7.95e-10, .25, 3e-10]])
+    assert stress_at_points(p, np.zeros(p.ndof), [[7.95e-10, .25, 9e-10]]).cell_ids[0] == 20
+
+
+def test_rounded_surface_points_and_meshes_of_mixed_size_are_quick():
+    import time
+    fine = box(1, 4).mesh
+    n = len(fine.coordinates)
+    x = np.vstack([fine.coordinates, [[-20, -20, 1], [40, -20, 1], [-20, 40, 1], [0, 0, 11]]])
+    cells = np.vstack([fine.cells, [[n, n + 1, n + 2, n + 3]]])
+    p = solid(x, cells.tolist())
+    points = np.random.default_rng(8).random((1000, 3))
+    points[:500, 2] = -1e-16
+    points[500:, :2] += 2  # on the base of the large cell, whose centre is far away
+    points[500:, 2] = 1
+    start = time.perf_counter()
+    got = stress_at_points(p, np.zeros(p.ndof), points)
+    assert time.perf_counter() - start < 5
+    assert (got.cell_ids[500:] == len(cells) - 1).all()
+
+
+def test_a_mesh_of_impossible_size_is_refused_not_answered_with_nan():
+    p = solid(np.vstack([np.zeros(3), np.eye(3)]) * 1e155, [[0, 1, 2, 3]])
+    with pytest.raises(ValueError):
+        stress_at_points(p, np.zeros(p.ndof), [[2.5e154] * 3])
+
+
+def test_masks_in_any_container_are_refused():
+    from collections import UserList, deque
+    p = box(1, 0)
+    row = np.ma.masked_equal([.5, .5, 0.], 0)
+    for kind in (list, tuple, deque, UserList):
+        with pytest.raises(ValueError, match='masked'):
+            stress_at_points(p, np.zeros(p.ndof), kind([row]))
