@@ -30,7 +30,7 @@ def _plain(value, name):
 
     ``np.asarray`` drops the masks inside a list and what another array type knows about missing values.
     """
-    if isinstance(value, np.ndarray):
+    if type(value) in (np.ndarray, np.memmap, np.ma.MaskedArray):  # other subclasses may carry units
         if np.ma.is_masked(value):
             raise ValueError(f'{name} have masked (missing) entries')
         if value.dtype.kind not in 'fiu':  # complex, text, boolean or mixed objects: a cast could drop something
@@ -44,7 +44,10 @@ def _plain(value, name):
 
 
 def _real(value, name):
-    _plain(value, name)
+    try:
+        _plain(value, name)
+    except RecursionError:
+        raise ValueError(f'{name} are nested too deeply') from None
     try:
         return np.asarray(value, dtype=float)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -166,6 +169,25 @@ class _Cells:
         weights = [_exact_determinant(*self.corners[cell][list(face)], x) for face in _FACES]
         return None if min(weights) < 0 else np.array([float(w / sum(weights)) for w in weights])
 
+    def _reaches(self, cell, face, x, offset):
+        """Some point within the rounding of ``x`` is within reach of the face.
+
+        Such a point is looked for by going to and fro between the face and the box of all points that may have
+        been rounded to ``x``; each step gives a real pair of points, so a yes is certain.
+        """
+        rounding, reach = [Fraction(float(r)) for r in self.rounding[cell]], Fraction(float(self.reach[cell])) ** 2
+        distance = float(sum(d * d for d in offset)) ** .5
+        if distance > self.reach[cell] * 1.01 + sum(abs(float(d)) * float(r) for d, r in zip(offset, rounding)) \
+                / max(distance, 1e-300) * 1.01:  # farther than any rounding explains
+            return False
+        moved = [Fraction(0)] * 3
+        for _ in range(40):
+            if sum(d * d for d in offset) <= reach:
+                return True
+            moved = [min(max(Fraction(float(m - d)), -r), r) for m, d, r in zip(moved, offset, rounding)]
+            offset = _nearest_on_triangle(face, [p + m for p, m in zip(x, moved)])[2]
+        return False
+
     def _nearest_surface(self, cells, value, bound, point):
         """The cell with the nearest outer face within its slack of a point outside all cells, or -1, and the
         barycentric coordinates of the nearest point in that cell."""
@@ -179,11 +201,9 @@ class _Cells:
             for i, face in enumerate(_FACES):
                 if self.outer[4 * cell + i]:
                     squared, weights, offset = _nearest_on_triangle(corners[list(face)], x)
-                    offset = np.abs([float(d) for d in offset])
-                    distance = np.linalg.norm(offset)
-                    # rounding moves a point towards the surface by at most this
-                    rounding = offset @ self.rounding[cell] / distance if distance else 0
-                    if squared < best[0] and distance <= self.reach[cell] + rounding:
+                    if squared >= best[0]:
+                        continue
+                    if self._reaches(cell, corners[list(face)], x, offset):
                         full = np.zeros(4)
                         full[list(face)] = [float(w) for w in weights]
                         best = (squared, cell, full)

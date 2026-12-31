@@ -435,3 +435,35 @@ def test_the_search_reaches_a_point_at_the_tolerance_on_either_side_of_a_flat_ce
     x = np.array([[0, 0, 0], [1.9e-6, 0, 0], [0, 5e-5, 0], [0, 0, 5e-5]]) + [t, 0, 0]
     p = solid(x, [[0, 1, 2, 3]])
     assert stress_at_points(p, np.zeros(p.ndof), [[t - 1.4e-9, 1e-5, 1e-5]]).cell_ids[0] == 0
+
+
+# -- review round 7 -----------------------------------------------------------------------------
+@pytest.mark.parametrize('axis', [0, 1, 2])
+def test_rounding_along_one_axis_does_not_excuse_a_distance_along_another(axis):
+    shift = np.eye(3)[axis] * 1e6
+    p = solid(np.vstack([np.zeros(3), np.eye(3)]) + shift, [[0, 1, 2, 3]])
+    point = np.full(3, .25)
+    point[axis] = 1e6 - 2 * np.spacing(1e6)
+    assert stress_at_points(p, np.zeros(p.ndof), [point]).cell_ids[0] == 0  # rounding explains this much
+    point[(axis + 1) % 3] = -5e-10
+    with pytest.raises(PointOutsideSolid):
+        stress_at_points(p, np.zeros(p.ndof), [point])
+
+
+class Millimetres(np.ndarray):
+    unit = 'mm'
+
+
+def test_array_types_that_carry_more_than_numbers_are_refused(tmp_path):
+    p = box(1, 0)
+    x = np.array([[.25, .25, .25]])
+    with pytest.raises(ValueError, match='Millimetres'):
+        stress_at_points(p, np.zeros(p.ndof), x.view(Millimetres))
+    nested = []
+    nested.append(nested)
+    with pytest.raises(ValueError, match='nested'):
+        stress_at_points(p, np.zeros(p.ndof), nested)
+    stored = np.memmap(tmp_path / 'x', dtype=float, mode='w+', shape=(1, 3))
+    stored[:] = x
+    assert stress_at_points(p, np.zeros(p.ndof), stored).stress.shape == (1, 3, 3)
+    del stored
