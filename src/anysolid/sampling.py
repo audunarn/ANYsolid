@@ -15,6 +15,9 @@ class PointOutsideSolid(ValueError):
         self.rows = tuple(int(i) for i in rows)
         super().__init__(f'{len(self.rows)} sampling points lie outside the solid; first row {self.rows[0]}')
 
+    def __reduce__(self):  # the message is made from the rows: another process gets the same error
+        return type(self), (self.rows,)
+
 
 @dataclass(frozen=True, eq=False)
 class PointStress:
@@ -30,16 +33,15 @@ def _plain(value, name):
 
     ``np.asarray`` drops the masks inside a list and what another array type knows about missing values.
     """
-    if type(value) in (np.ndarray, np.memmap, np.ma.MaskedArray):  # other subclasses may carry units
-        if np.ma.is_masked(value):
-            raise ValueError(f'{name} have masked (missing) entries')
+    if isinstance(value, np.ma.MaskedArray):
+        raise ValueError(f'{name} are masked arrays, which may have missing entries or units; give plain arrays')
+    if type(value) in (np.ndarray, np.memmap):  # exactly: another array type may carry units
         if value.dtype.kind not in 'fiu':  # complex, text, boolean or mixed objects: a cast could drop something
             raise ValueError(f'{name} must be real numbers, not {value.dtype}')
-    elif isinstance(value, (list, tuple)):
+    elif type(value) in (list, tuple):
         for v in value:
             _plain(v, name)
-    elif isinstance(value, bool) or not (isinstance(value, (int, float))
-                                         or isinstance(value, np.generic) and value.dtype.kind in 'fiu'):
+    elif type(value) not in (int, float) and not (isinstance(value, np.generic) and value.dtype.kind in 'fiu'):
         raise ValueError(f'{name} must be NumPy arrays or lists of real numbers, not {type(value).__name__}')
 
 
@@ -78,8 +80,23 @@ def _exact_determinant(a, b, c, x):
     return a2 * (b0 * c1 - b1 * c0) + a0 * (b1 * c2 - b2 * c1) + a1 * (b2 * c0 - b0 * c2)
 
 
+def _meets_box(corners, half):
+    """A triangle and the box ``|x| <= half`` have a point in common: exact, by the 13 separating directions."""
+    def cross(p, q):
+        return [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]]
+
+    unit = [[int(i == k) for i in range(3)] for k in range(3)]
+    edges = [[q - p for p, q in zip(corners[i], corners[i - 2])] for i in range(3)]
+    for axis in [*unit, cross(edges[0], edges[1]), *(cross(u, e) for u in unit for e in edges)]:
+        along = [sum(a * v for a, v in zip(axis, corner)) for corner in corners]
+        size = sum(abs(a) * h for a, h in zip(axis, half))
+        if min(along) > size or max(along) < -size:
+            return False
+    return True
+
+
 def _nearest_on_triangle(corners, x):
-    """The point of a triangle nearest to ``x``, exact: squared distance, weights of the corners, offset of ``x``."""
+    """The point of a triangle nearest to ``x``, exact: squared distance and weights of the corners."""
     a, b, c = ([Fraction(float(v)) for v in p] for p in corners)
 
     def minus(p, q):
@@ -91,7 +108,7 @@ def _nearest_on_triangle(corners, x):
     def measured(weights):
         on = [sum(w * v for w, v in zip(weights, column)) for column in zip(a, b, c)]
         offset = minus(x, on)
-        return dot(offset, offset), weights, offset
+        return dot(offset, offset), weights
 
     ab, ac, ax = minus(b, a), minus(c, a), minus(x, a)
     d00, d01, d11, d20, d21 = dot(ab, ab), dot(ab, ac), dot(ac, ac), dot(ax, ab), dot(ax, ac)
@@ -169,24 +186,14 @@ class _Cells:
         weights = [_exact_determinant(*self.corners[cell][list(face)], x) for face in _FACES]
         return None if min(weights) < 0 else np.array([float(w / sum(weights)) for w in weights])
 
-    def _reaches(self, cell, face, x, offset):
-        """Some point within the rounding of ``x`` is within reach of the face.
-
-        Such a point is looked for by going to and fro between the face and the box of all points that may have
-        been rounded to ``x``; each step gives a real pair of points, so a yes is certain.
-        """
-        rounding, reach = [Fraction(float(r)) for r in self.rounding[cell]], Fraction(float(self.reach[cell])) ** 2
-        distance = float(sum(d * d for d in offset)) ** .5
-        if distance > self.reach[cell] * 1.01 + sum(abs(float(d)) * float(r) for d, r in zip(offset, rounding)) \
-                / max(distance, 1e-300) * 1.01:  # farther than any rounding explains
-            return False
-        moved = [Fraction(0)] * 3
-        for _ in range(40):
-            if sum(d * d for d in offset) <= reach:
-                return True
-            moved = [min(max(Fraction(float(m - d)), -r), r) for m, d, r in zip(moved, offset, rounding)]
-            offset = _nearest_on_triangle(face, [p + m for p, m in zip(x, moved)])[2]
-        return False
+    def _reaches(self, cell, face, x, squared):
+        """The face is within reach of the point, or of some point that may have been rounded to it."""
+        reach = self.reach[cell]
+        if squared <= Fraction(float(reach)) ** 2:
+            return True
+        # a box of all such points, larger by what is within reach in every direction
+        half = [Fraction(float(r + reach / 1.7321)) for r in self.rounding[cell]]
+        return _meets_box([[Fraction(float(p)) - q for p, q in zip(corner, x)] for corner in face], half)
 
     def _nearest_surface(self, cells, value, bound, point):
         """The cell with the nearest outer face within its slack of a point outside all cells, or -1, and the
@@ -200,10 +207,10 @@ class _Cells:
                 continue
             for i, face in enumerate(_FACES):
                 if self.outer[4 * cell + i]:
-                    squared, weights, offset = _nearest_on_triangle(corners[list(face)], x)
+                    squared, weights = _nearest_on_triangle(corners[list(face)], x)
                     if squared >= best[0]:
                         continue
-                    if self._reaches(cell, corners[list(face)], x, offset):
+                    if self._reaches(cell, corners[list(face)], x, squared):
                         full = np.zeros(4)
                         full[list(face)] = [float(w) for w in weights]
                         best = (squared, cell, full)

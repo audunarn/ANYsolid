@@ -353,7 +353,7 @@ def test_masks_in_any_container_are_refused():
     p = box(1, 0)
     row = np.ma.masked_equal([.5, .5, 0.], 0)
     for kind in (list, tuple, deque, UserList):
-        with pytest.raises(ValueError, match='masked|not deque|not UserList'):
+        with pytest.raises(ValueError, match='masked|not deque|not UserList|not MaskedArray'):
             stress_at_points(p, np.zeros(p.ndof), kind([row]))
 
 
@@ -467,3 +467,41 @@ def test_array_types_that_carry_more_than_numbers_are_refused(tmp_path):
     stored[:] = x
     assert stress_at_points(p, np.zeros(p.ndof), stored).stress.shape == (1, 3, 3)
     del stored
+
+
+# -- review round 8 -----------------------------------------------------------------------------
+def test_points_rounded_off_faces_in_any_direction_far_from_the_origin_are_on_the_surface():
+    t, s, d = 1e6, 2.**-10, 2.**-35
+    p = solid([[t, 0, 0], [t + s, s / 32, 0], [t, s, 0], [t, 0, s]], [[0, 1, 2, 3]])
+    point = [t + (s / 4 - d), (s / 4 - d) / 32, s / 4]
+    assert stress_at_points(p, np.zeros(p.ndof), [point]).cell_ids[0] == 0
+    rng = np.random.default_rng(31)
+    for _ in range(40):
+        x = rng.random((4, 3)) * 1e-3 + rng.choice([0, 1e3, 1e6], 3)
+        if abs(np.linalg.det(x[1:] - x[0])) < 1e-11:
+            continue
+        p = solid(x, [[0, 1, 2, 3]])
+        weights = rng.dirichlet((1, 1, 1), 12)
+        origin = x[0]  # the products are formed near zero, the sum is rounded once
+        points = origin + weights @ (x[:3] - origin)
+        assert (stress_at_points(p, np.zeros(p.ndof), points).cell_ids == 0).all()
+
+
+def test_masked_wrappers_and_number_types_with_units_are_refused():
+    class Metre(float):
+        unit = 'mm'
+
+    class Lengths(list):
+        unit = 'mm'
+
+    p = box(1, 0)
+    x = np.array([[.25, .25, .25]])
+    for points in (np.ma.array(x.view(Millimetres)), np.ma.array(x), [[Metre(.2)] * 3], Lengths(x.tolist())):
+        with pytest.raises(ValueError, match='sampling points'):
+            stress_at_points(p, np.zeros(p.ndof), points)
+
+
+def test_the_refusal_survives_the_way_to_another_process():
+    import pickle
+    error = pickle.loads(pickle.dumps(PointOutsideSolid((0, 2))))
+    assert type(error) is PointOutsideSolid and error.rows == (0, 2) and '2 sampling points' in str(error)
