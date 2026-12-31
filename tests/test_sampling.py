@@ -353,7 +353,7 @@ def test_masks_in_any_container_are_refused():
     p = box(1, 0)
     row = np.ma.masked_equal([.5, .5, 0.], 0)
     for kind in (list, tuple, deque, UserList):
-        with pytest.raises(ValueError, match='masked'):
+        with pytest.raises(ValueError, match='masked|not deque|not UserList'):
             stress_at_points(p, np.zeros(p.ndof), kind([row]))
 
 
@@ -389,11 +389,20 @@ def test_long_thin_cells_do_not_make_every_cell_a_candidate():
     assert (whole >= 0).all()
 
 
-def test_a_buffer_of_numbers_is_ordinary_input():
+class Lazy:
+    """Like a dask or xarray array: gives plain values to NumPy and forgets what was missing."""
+
+    def __array__(self, dtype=None, copy=None):
+        return np.full(3, .2)
+
+
+def test_only_numpy_arrays_and_lists_of_numbers_are_read():
     p = box(1, 0)
-    a = np.zeros((2, p.ndof))
-    got = stress_at_points(p, memoryview(a), memoryview(np.array([[.2, .2, .2]])))
-    assert got.stress.shape == (2, 1, 3, 3)
+    a = np.zeros(p.ndof)
+    assert stress_at_points(p, a.tolist(), [(.2, .2, np.float32(.2))]).stress.shape == (1, 3, 3)
+    for points in (Lazy(), [Lazy()], memoryview(np.ma.masked_equal([[.2, .2, 0]], 0)), [[.2, .2, True]], '222'):
+        with pytest.raises(ValueError, match='sampling points'):
+            stress_at_points(p, a, points)
 
 
 # -- review round 5 -----------------------------------------------------------------------------
@@ -408,3 +417,21 @@ def test_a_large_coordinate_along_a_face_does_not_widen_the_tolerance_across_it(
         else:
             with pytest.raises(PointOutsideSolid):
                 stress_at_points(p, np.zeros(p.ndof), [point])
+
+
+# -- review round 6 -----------------------------------------------------------------------------
+def test_a_point_rounded_off_a_sloped_face_is_on_the_surface():
+    t, s, d = 1e6, 2.**-10, 2.**-35
+    x = [[t, 0, 0], [t, s, 0], [t + s, 0, -s], [t, 0, -s]]
+    p = solid(x, [[0, 1, 2, 3]])
+    point = [t + (s / 4 - d), s / 4, -s / 4 + d]
+    assert stress_at_points(p, np.zeros(p.ndof), [point]).cell_ids[0] == 0
+
+
+def test_the_search_reaches_a_point_at_the_tolerance_on_either_side_of_a_flat_cell():
+    p = solid([[0, 0, 0], [5e-10, 0, 0], [0, 1, 0], [0, 0, 1]], [[0, 1, 2, 3]])
+    assert stress_at_points(p, np.zeros(p.ndof), [[-9e-11, .25, .25], [2.5e-10 + 9e-11, .25, .25]]).cell_ids.sum() == 0
+    t = 1e6
+    x = np.array([[0, 0, 0], [1.9e-6, 0, 0], [0, 5e-5, 0], [0, 0, 5e-5]]) + [t, 0, 0]
+    p = solid(x, [[0, 1, 2, 3]])
+    assert stress_at_points(p, np.zeros(p.ndof), [[t - 1.4e-9, 1e-5, 1e-5]]).cell_ids[0] == 0

@@ -25,28 +25,28 @@ class PointStress:
     tensor_convention: str = 'physical_tensor'
 
 
-def _masked(value):
-    """A masked entry anywhere in arrays and containers; ``np.asarray`` would drop the mask of an inner array."""
-    if isinstance(value, np.ndarray) and value.dtype != object:
-        return np.ma.is_masked(value)
-    if np.ma.is_masked(value):
-        return True
-    if isinstance(value, (str, bytes)) or getattr(value, 'ndim', 1) == 0:
-        return False
-    try:
-        return any(_masked(v) for v in value)
-    except (TypeError, NotImplementedError):  # not a container, or a buffer of plain numbers
-        return False
+def _plain(value, name):
+    """Refuse everything but NumPy arrays and lists of real numbers without missing entries.
+
+    ``np.asarray`` drops the masks inside a list and what another array type knows about missing values.
+    """
+    if isinstance(value, np.ndarray):
+        if np.ma.is_masked(value):
+            raise ValueError(f'{name} have masked (missing) entries')
+        if value.dtype.kind not in 'fiu':  # complex, text, boolean or mixed objects: a cast could drop something
+            raise ValueError(f'{name} must be real numbers, not {value.dtype}')
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            _plain(v, name)
+    elif isinstance(value, bool) or not (isinstance(value, (int, float))
+                                         or isinstance(value, np.generic) and value.dtype.kind in 'fiu'):
+        raise ValueError(f'{name} must be NumPy arrays or lists of real numbers, not {type(value).__name__}')
 
 
 def _real(value, name):
-    if _masked(value):
-        raise ValueError(f'{name} have masked (missing) entries')
+    _plain(value, name)
     try:
-        a = np.asarray(value)
-        if a.dtype.kind not in 'fiu':  # complex, text, boolean or mixed objects: a cast could drop something
-            raise TypeError(f'not {a.dtype}')
-        return a.astype(float)
+        return np.asarray(value, dtype=float)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f'{name} must be real numbers ({exc})') from None
 
@@ -119,19 +119,19 @@ class _Cells:
         # on the surface: within 1e-10 of the cell's extent once the rounding of each coordinate is taken off
         self.rounding = 8 * np.finfo(float).eps * np.max(np.abs(self.corners), axis=1)
         self.reach = 1e-10 * np.max(self.high - self.low, axis=1)
-        self.slack = self.reach[:, None] + self.rounding  # along each axis at most
+        self.slack = self.reach + self.rounding.max(axis=1)  # at most
         faces = np.sort(mesh.cells[:, _FACES], axis=2).reshape(-1, 3)
         _, first, count = np.unique(faces, axis=0, return_index=True, return_counts=True)
         self.outer = np.zeros(len(faces), dtype=bool)  # face i of cell c, at 4c + i, belongs to no other cell
         self.outer[first[count == 1]] = True
         # one tree per box size (a factor 2 along each axis), in units of that size: a box that holds a point has
         # its centre within 1 of it along every axis, and few other boxes have, also among long thin cells
-        half = (self.high - self.low) / 2 + 2 * self.slack
+        half = (self.high - self.low) / 2 + 2 * self.slack[:, None]
         size, group = np.unique(np.frexp(half)[1], axis=0, return_inverse=True)
         self.trees = []
         for k, exponent in enumerate(size):
             members, scale = np.flatnonzero(group.ravel() == k), np.ldexp(1.0, exponent)
-            self.trees.append((members, cKDTree((self.low + half)[members] / scale), scale))
+            self.trees.append((members, cKDTree((self.low + self.high)[members] / 2 / scale), scale))
         self.limit = 200_000  # pairs of a point and a candidate handled at a time (memory)
 
     def _pairs(self, points):
@@ -142,7 +142,7 @@ class _Cells:
             count = np.fromiter(map(len, hits), dtype=np.int64, count=len(hits))
             row = np.repeat(np.arange(len(points)), count)
             cell = members[np.fromiter((c for hit in hits for c in hit), dtype=np.int64, count=count.sum())]
-            slack = self.slack[cell]
+            slack = self.slack[cell][:, None]
             keep = np.all((points[row] >= self.low[cell] - slack) & (points[row] <= self.high[cell] + slack), axis=1)
             rows.append(row[keep])
             cells.append(cell[keep])
@@ -174,13 +174,16 @@ class _Cells:
         for cell, v, e in zip(cells, value, bound):
             corners, slack = self.corners[cell], self.slack[cell]
             size = np.linalg.norm(self.high[cell] - self.low[cell])
-            if np.any(-v - e > 2 * np.linalg.norm(slack) * size * size):  # farther than that outside one face plane
+            if np.any(-v - e > 2 * slack * size * size):  # farther than that outside one face plane
                 continue
             for i, face in enumerate(_FACES):
                 if self.outer[4 * cell + i]:
                     squared, weights, offset = _nearest_on_triangle(corners[list(face)], x)
-                    beyond = np.maximum(np.abs([float(d) for d in offset]) - self.rounding[cell], 0)
-                    if squared < best[0] and np.linalg.norm(beyond) <= self.reach[cell]:
+                    offset = np.abs([float(d) for d in offset])
+                    distance = np.linalg.norm(offset)
+                    # rounding moves a point towards the surface by at most this
+                    rounding = offset @ self.rounding[cell] / distance if distance else 0
+                    if squared < best[0] and distance <= self.reach[cell] + rounding:
                         full = np.zeros(4)
                         full[list(face)] = [float(w) for w in weights]
                         best = (squared, cell, full)
@@ -189,7 +192,7 @@ class _Cells:
     def locate(self, points):
         """Cell of each point, or -1; and ``{row: barycentric coordinates}`` of the points on or moved to a face."""
         found, moved = np.full(len(points), -1, dtype=np.int64), {}
-        pad = self.slack.max(axis=0)
+        pad = self.slack.max()
         near = np.flatnonzero(np.all((points >= self.low.min(axis=0) - pad)
                                      & (points <= self.high.max(axis=0) + pad), axis=1))
         if not len(near):
