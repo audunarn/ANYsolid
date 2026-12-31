@@ -394,3 +394,17 @@ def test_a_buffer_of_numbers_is_ordinary_input():
     a = np.zeros((2, p.ndof))
     got = stress_at_points(p, memoryview(a), memoryview(np.array([[.2, .2, .2]])))
     assert got.stress.shape == (2, 1, 3, 3)
+
+
+# -- review round 5 -----------------------------------------------------------------------------
+@pytest.mark.parametrize('shift', [[1e6, 0, 0], [0, 1e6, 0], [1e6, 1e6, 0]])
+def test_a_large_coordinate_along_a_face_does_not_widen_the_tolerance_across_it(shift):
+    x = np.vstack([np.zeros(3), np.eye(3)]) * 1e-3 + shift
+    p = solid(x, [[0, 1, 2, 3]])
+    for depth, inside in ((-1e-9, False), (-1e-14, True)):
+        point = np.array([.25e-3, .25e-3, depth]) + shift
+        if inside:
+            assert stress_at_points(p, np.zeros(p.ndof), [point]).cell_ids[0] == 0
+        else:
+            with pytest.raises(PointOutsideSolid):
+                stress_at_points(p, np.zeros(p.ndof), [point])

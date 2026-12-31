@@ -76,7 +76,7 @@ def _exact_determinant(a, b, c, x):
 
 
 def _nearest_on_triangle(corners, x):
-    """Weights of the corners at the point of a triangle nearest to ``x``, and the squared distance: exact."""
+    """Weights of the corners at the point of a triangle nearest to ``x``, with the squared distance (first) and the offset: exact."""
     a, b, c = ([Fraction(float(v)) for v in p] for p in corners)
 
     def minus(p, q):
@@ -87,7 +87,8 @@ def _nearest_on_triangle(corners, x):
 
     def measured(weights):
         on = [sum(w * v for w, v in zip(weights, column)) for column in zip(a, b, c)]
-        return dot(minus(x, on), minus(x, on)), weights
+        offset = minus(x, on)
+        return dot(offset, offset), weights, offset
 
     ab, ac, ax = minus(b, a), minus(c, a), minus(x, a)
     d00, d01, d11, d20, d21 = dot(ab, ab), dot(ab, ac), dot(ac, ac), dot(ax, ab), dot(ax, ac)
@@ -115,22 +116,22 @@ class _Cells:
         if np.max(np.abs(self.corners)) > 1e90:
             raise ValueError('the coordinates of the mesh are too large to evaluate')
         self.low, self.high = self.corners.min(axis=1), self.corners.max(axis=1)
-        # on the surface: within 1e-10 of the cell's extent, or the rounding of its coordinates
-        self.slack = (1e-10 * np.max(self.high - self.low, axis=1)
-                      + 8 * np.finfo(float).eps * np.max(np.abs(self.corners), axis=(1, 2)))
+        # on the surface: along each axis within 1e-10 of the cell's extent plus the rounding of that coordinate
+        self.slack = (1e-10 * np.max(self.high - self.low, axis=1)[:, None]
+                      + 8 * np.finfo(float).eps * np.max(np.abs(self.corners), axis=1))
         faces = np.sort(mesh.cells[:, _FACES], axis=2).reshape(-1, 3)
         _, first, count = np.unique(faces, axis=0, return_index=True, return_counts=True)
         self.outer = np.zeros(len(faces), dtype=bool)  # face i of cell c, at 4c + i, belongs to no other cell
         self.outer[first[count == 1]] = True
         # one tree per box size (a factor 2 along each axis), in units of that size: a box that holds a point has
         # its centre within 1 of it along every axis, and few other boxes have, also among long thin cells
-        half = (self.high - self.low) / 2 + 2 * self.slack[:, None]
+        half = (self.high - self.low) / 2 + 2 * self.slack
         size, group = np.unique(np.frexp(half)[1], axis=0, return_inverse=True)
         self.trees = []
         for k, exponent in enumerate(size):
             members, scale = np.flatnonzero(group.ravel() == k), np.ldexp(1.0, exponent)
             self.trees.append((members, cKDTree((self.low + half)[members] / scale), scale))
-        self.limit = 2_000_000  # pairs of a point and a candidate handled at a time (memory)
+        self.limit = 200_000  # pairs of a point and a candidate handled at a time (memory)
 
     def _pairs(self, points):
         """Rows and cells of every pair of a point and a cell whose box, grown by its slack, holds it."""
@@ -140,7 +141,7 @@ class _Cells:
             count = np.fromiter(map(len, hits), dtype=np.int64, count=len(hits))
             row = np.repeat(np.arange(len(points)), count)
             cell = members[np.fromiter((c for hit in hits for c in hit), dtype=np.int64, count=count.sum())]
-            slack = self.slack[cell][:, None]
+            slack = self.slack[cell]
             keep = np.all((points[row] >= self.low[cell] - slack) & (points[row] <= self.high[cell] + slack), axis=1)
             rows.append(row[keep])
             cells.append(cell[keep])
@@ -172,12 +173,12 @@ class _Cells:
         for cell, v, e in zip(cells, value, bound):
             corners, slack = self.corners[cell], self.slack[cell]
             size = np.linalg.norm(self.high[cell] - self.low[cell])
-            if np.any(-v - e > 2 * slack * size * size):  # farther than that outside one face plane
+            if np.any(-v - e > 2 * np.linalg.norm(slack) * size * size):  # farther than that outside one face plane
                 continue
             for i, face in enumerate(_FACES):
                 if self.outer[4 * cell + i]:
-                    squared, weights = _nearest_on_triangle(corners[list(face)], x)
-                    if squared <= Fraction(float(slack)) ** 2 and squared < best[0]:
+                    squared, weights, offset = _nearest_on_triangle(corners[list(face)], x)
+                    if squared < best[0] and all(abs(d) <= float(s) for d, s in zip(offset, slack)):
                         full = np.zeros(4)
                         full[list(face)] = [float(w) for w in weights]
                         best = (squared, cell, full)
@@ -186,7 +187,7 @@ class _Cells:
     def locate(self, points):
         """Cell of each point, or -1; and ``{row: barycentric coordinates}`` of the points on or moved to a face."""
         found, moved = np.full(len(points), -1, dtype=np.int64), {}
-        pad = self.slack.max()
+        pad = self.slack.max(axis=0)
         near = np.flatnonzero(np.all((points >= self.low.min(axis=0) - pad)
                                      & (points <= self.high.max(axis=0) + pad), axis=1))
         if not len(near):
@@ -242,7 +243,8 @@ def stress_at_points(prepared, coefficients, points):
     it: nothing is averaged, smoothed or extrapolated, so the value is that of the discrete field. The stress
     jumps between cells. A point on a shared face, edge or vertex gets the value of one of its cells; move it
     into a cell to choose the side. Which cell holds a point is decided exactly. A point up to 1e-10 of the
-    cell's size outside the surface counts as on it and gets the value at the surface.
+    cell's size outside the surface, plus the rounding of its coordinates (8 eps), counts as on it and gets the
+    value at the surface. Cells hundreds of times longer than thick and askew to the axes are found slowly.
     """
     a, x = _real(coefficients, 'coefficients'), _real(points, 'sampling points')
     if a.ndim not in (1, 2) or a.shape[-1] != prepared.ndof or not np.isfinite(a).all():
