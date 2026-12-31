@@ -28,6 +28,9 @@ class PointStress:
     tensor_convention: str = 'physical_tensor'
 
 
+_NUMBERS = {int, float, *(t for t in np.sctypeDict.values() if np.dtype(t).kind in 'fiu')}  # exactly these
+
+
 def _plain(value, name):
     """Refuse everything but NumPy arrays and lists of real numbers without missing entries.
 
@@ -41,7 +44,7 @@ def _plain(value, name):
     elif type(value) in (list, tuple):
         for v in value:
             _plain(v, name)
-    elif type(value) not in (int, float) and not (isinstance(value, np.generic) and value.dtype.kind in 'fiu'):
+    elif type(value) not in _NUMBERS:
         raise ValueError(f'{name} must be NumPy arrays or lists of real numbers, not {type(value).__name__}')
 
 
@@ -136,7 +139,7 @@ class _Cells:
         if np.max(np.abs(self.corners)) > 1e90:
             raise ValueError('the coordinates of the mesh are too large to evaluate')
         self.low, self.high = self.corners.min(axis=1), self.corners.max(axis=1)
-        # on the surface: within 1e-10 of the cell's extent once the rounding of each coordinate is taken off
+        # on the surface: within 1e-10 of the cell's extent, or off it by the rounding of the coordinates
         self.rounding = 8 * np.finfo(float).eps * np.max(np.abs(self.corners), axis=1)
         self.reach = 1e-10 * np.max(self.high - self.low, axis=1)
         self.slack = self.reach + self.rounding.max(axis=1)  # at most
@@ -187,13 +190,11 @@ class _Cells:
         return None if min(weights) < 0 else np.array([float(w / sum(weights)) for w in weights])
 
     def _reaches(self, cell, face, x, squared):
-        """The face is within reach of the point, or of some point that may have been rounded to it."""
-        reach = self.reach[cell]
-        if squared <= Fraction(float(reach)) ** 2:
+        """The face is within reach of the point, or meets the box of all points that may have been rounded to it."""
+        if squared <= Fraction(float(self.reach[cell])) ** 2:
             return True
-        # a box of all such points, larger by what is within reach in every direction
-        half = [Fraction(float(r + reach / 1.7321)) for r in self.rounding[cell]]
-        return _meets_box([[Fraction(float(p)) - q for p, q in zip(corner, x)] for corner in face], half)
+        return _meets_box([[Fraction(float(p)) - q for p, q in zip(corner, x)] for corner in face],
+                          [Fraction(float(r)) for r in self.rounding[cell]])
 
     def _nearest_surface(self, cells, value, bound, point):
         """The cell with the nearest outer face within its slack of a point outside all cells, or -1, and the
@@ -275,7 +276,7 @@ def stress_at_points(prepared, coefficients, points):
     it: nothing is averaged, smoothed or extrapolated, so the value is that of the discrete field. The stress
     jumps between cells. A point on a shared face, edge or vertex gets the value of one of its cells; move it
     into a cell to choose the side. Which cell holds a point is decided exactly. A point up to 1e-10 of the
-    cell's size outside the surface, plus the rounding of its coordinates (8 eps), counts as on it and gets the
+    cell's size outside the surface, or off it by the rounding of its coordinates (8 eps), counts as on it and gets the
     value at the surface. Cells hundreds of times longer than thick and askew to the axes are found slowly.
     """
     a, x = _real(coefficients, 'coefficients'), _real(points, 'sampling points')

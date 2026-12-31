@@ -353,7 +353,7 @@ def test_masks_in_any_container_are_refused():
     p = box(1, 0)
     row = np.ma.masked_equal([.5, .5, 0.], 0)
     for kind in (list, tuple, deque, UserList):
-        with pytest.raises(ValueError, match='masked|not deque|not UserList|not MaskedArray'):
+        with pytest.raises(ValueError, match='masked|not deque|not UserList'):
             stress_at_points(p, np.zeros(p.ndof), kind([row]))
 
 
@@ -491,12 +491,15 @@ def test_masked_wrappers_and_number_types_with_units_are_refused():
     class Metre(float):
         unit = 'mm'
 
+    class Millimetre(np.float64):
+        unit = 'mm'
+
     class Lengths(list):
         unit = 'mm'
 
     p = box(1, 0)
     x = np.array([[.25, .25, .25]])
-    for points in (np.ma.array(x.view(Millimetres)), np.ma.array(x), [[Metre(.2)] * 3], Lengths(x.tolist())):
+    for points in (np.ma.array(x.view(Millimetres)), np.ma.array(x), [[Metre(.2)] * 3], [[Millimetre(.2)] * 3], Lengths(x.tolist())):
         with pytest.raises(ValueError, match='sampling points'):
             stress_at_points(p, np.zeros(p.ndof), points)
 
@@ -505,3 +508,17 @@ def test_the_refusal_survives_the_way_to_another_process():
     import pickle
     error = pickle.loads(pickle.dumps(PointOutsideSolid((0, 2))))
     assert type(error) is PointOutsideSolid and error.rows == (0, 2) and '2 sampling points' in str(error)
+
+
+def test_the_two_reasons_to_count_as_on_the_surface():
+    # within 1e-10 of the cell's size, or explained by rounding (8 eps of the coordinate); not the sum of both
+    p = solid(np.vstack([np.zeros(3), np.eye(3)]) + [1e6, 0, 0], [[0, 1, 2, 3]])
+    step = np.spacing(1e6 - 1)
+    allowed = 8 * np.finfo(float).eps * (1e6 + 1)
+    for n in range(1, 40):
+        point = [[1e6 - n * step, .25, .25]]
+        if n * step <= allowed:
+            assert stress_at_points(p, np.zeros(p.ndof), point).cell_ids[0] == 0
+        else:
+            with pytest.raises(PointOutsideSolid):
+                stress_at_points(p, np.zeros(p.ndof), point)

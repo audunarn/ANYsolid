@@ -117,7 +117,7 @@ value is that of the discrete field in the one cell that holds the point: no
 averaging, smoothing or extrapolation. Stress jumps between cells, so a point on
 a shared face gets the value of one of its cells. Which cell holds a point is
 decided exactly on the stored coordinates. A point up to 1e-10 of the cell's size
-outside the surface, plus the rounding of its coordinates (8 eps), gets the value
+outside the surface, or off it by the rounding of its coordinates (8 eps), gets the value
 at the surface; any other point outside is refused with `PointOutsideSolid`,
 whose `rows` names all of them.
 Complex fields are refused: give the real and imaginary part as two fields.
